@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.egg-info/
+.eggs/
+build/
+dist/
+*.spec.bak
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime state & personal data — never commit these
+config/
+sessions/
+gentl/*.cti
+*.log
+
+# Local editor / OS junk
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# PyInstaller build cache
+FrameK-build/

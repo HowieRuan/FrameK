@@ -1,0 +1,9 @@
+# FrameK — 运行时依赖（Python 3.10 x64 测试通过）
+PySide6==6.7.3
+PySide6-Fluent-Widgets==1.11.3
+pyqtgraph==0.13.7
+numpy==1.22.3
+opencv-python==4.5.5.64
+# 通用 GenTL / GenICam 后端（Harvesters + EMVA genicam）
+harvesters==1.4.3
+genicam==1.6.0

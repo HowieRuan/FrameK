@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "framek"
+version = "1.0.0"
+description = "PIN-gated camera workspace for in-situ swelling observation: self-tracking virtual micrometer, live trend, evidence-chain sessions and vendor-neutral camera backends."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "FrameK contributors" }]
+keywords = ["swelling", "in-situ", "optical metrology", "computer vision", "camera", "GenTL", "PySide6"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.10",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+dependencies = [
+    "PySide6==6.7.3",
+    "PySide6-Fluent-Widgets==1.11.3",
+    "pyqtgraph==0.13.7",
+    "numpy==1.22.3",
+    "opencv-python==4.5.5.64",
+    "harvesters==1.4.3",
+    "genicam==1.6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pyinstaller>=6.10", "Pillow>=9.0"]
+
+[project.gui-scripts]
+framek = "framek.app:run"
+
+[tool.setuptools.packages.find]
+include = ["framek*"]

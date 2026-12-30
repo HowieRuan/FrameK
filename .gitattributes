@@ -1,0 +1,13 @@
+# Normalize text files in the repository; check out Windows batch files with CRLF.
+* text=auto
+.gitattributes text eol=lf
+.gitignore text eol=lf
+LICENSE text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.toml text eol=lf
+*.spec text eol=lf
+*.bat text eol=crlf
+*.png binary
+*.ico binary
