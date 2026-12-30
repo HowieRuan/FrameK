@@ -25,8 +25,8 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame,
 
 from .. import __version__, theme
 from ..analysis import (AXIS_H, AXIS_V, EdgeResult, Rail, detect_edges,
-                        follow_edges, make_rail, rail_from_config,
-                        rail_to_config)
+                        follow_edges, make_rail, profile_for_rail, rail_from_config,
+                        rail_to_config, reacquire_edges, snap_edges)
 from ..cameras import BACKEND_LABELS, scan_sources
 from ..cameras.base import CameraError, CameraSource, FramePacket, friendly_error
 from ..cameras.worker import CaptureWorker, DeviceScanner
@@ -134,6 +134,9 @@ class WorkbenchPage(QWidget):
         self._chart_dirty = False
         self._syncing = False
         self._syncing_rail = False
+        self._rail_ui_on = False
+        self._miss_frames = 0
+        self._last_auto_threshold = 0.0
         self._persist_geom_pending = False
         self._persist_params_pending = False
         self._last_geom_edit = True
@@ -553,12 +556,38 @@ class WorkbenchPage(QWidget):
         row2.setSpacing(6)
         l2 = field_label("对比")
         l2.setFixedWidth(54)
-        l2.setToolTip("样品比背景暗选「暗样品」，比背景亮选「亮样品」")
+        l2.setToolTip("自动：逐帧比较暗样品 / 亮样品两种假设并选用更强的一对；也可手动指定")
         row2.addWidget(l2)
-        self.seg_polarity = Segmented([("dark", "暗样品"), ("bright", "亮样品")])
+        self.seg_polarity = Segmented([("auto", "自动"), ("dark", "暗样品"), ("bright", "亮样品")])
         self.seg_polarity.changed.connect(self._on_polarity_changed)
         row2.addWidget(self.seg_polarity, 1)
         card.body.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        row3.setContentsMargins(0, 0, 0, 0)
+        row3.setSpacing(6)
+        l3 = field_label("捕捉")
+        l3.setFixedWidth(54)
+        l3.setToolTip("自动捕捉：每帧在搜索窗内自动寻找边缘并测量（默认）。\n固定卡尺：不做边缘检测，宽度就是两条把手之间的距离")
+        row3.addWidget(l3)
+        self.seg_detect = Segmented([("auto", "自动捕捉"), ("fixed", "固定卡尺")])
+        self.seg_detect.setToolTip("自动捕捉：每帧自动寻边，适合会随溶胀 / 收缩移动的边界\n固定卡尺：不检测边缘，宽度 = 两把手间距，适合对准已知刻度或纯手动量取")
+        self.seg_detect.changed.connect(self._on_detect_changed)
+        row3.addWidget(self.seg_detect, 1)
+        card.body.addLayout(row3)
+
+        row4 = QHBoxLayout()
+        row4.setContentsMargins(0, 0, 0, 0)
+        row4.setSpacing(6)
+        l4 = field_label("阈值")
+        l4.setFixedWidth(54)
+        l4.setToolTip("自动阈值：按当前帧梯度剖面的噪声水平（4 × MAD）实时计算，无需调参\n手动阈值：使用下方「手动阈值」数值作为最小边缘梯度")
+        row4.addWidget(l4)
+        self.seg_threshold = Segmented([("auto", "自动阈值"), ("manual", "手动阈值")])
+        self.seg_threshold.setToolTip("自动阈值：随噪声 / 照明自适应（推荐，先试它）\n手动阈值：切到「手动阈值」后，用下方滑尺 / 数字框自行指定最小梯度")
+        self.seg_threshold.changed.connect(self._on_threshold_mode_changed)
+        row4.addWidget(self.seg_threshold, 1)
+        card.body.addLayout(row4)
 
         trow = QHBoxLayout()
         trow.setContentsMargins(0, 1, 0, 1)
@@ -592,20 +621,33 @@ class WorkbenchPage(QWidget):
         self.smooth_ps.setToolTip("灰度剖面的高斯平滑 σ（像素）；噪声大时适当增大")
         self.smooth_ps.valueChanged.connect(lambda v: self._on_rail_param("smooth", float(v)))
         card.body.addWidget(self.smooth_ps)
-        self.min_strength_ps = ParamSlider("最小梯度", 0.1, 10.0, 0.1, 1, "", value=1.0, inline=True)
-        self.min_strength_ps.setToolTip("边缘有效所需的最小灰度梯度（灰度/像素）；低于该值判为未锁定")
+        self.min_strength_ps = ParamSlider("手动阈值", 0.1, 50.0, 0.1, 2, "", value=1.0, inline=True)
+        self.min_strength_ps.setToolTip("手动阈值：边缘有效所需的最小灰度梯度（灰度/像素）。阈值模式为「自动阈值」时此处只读显示当前自动阈值")
         self.min_strength_ps.valueChanged.connect(lambda v: self._on_rail_param("min_strength", float(v)))
         card.body.addWidget(self.min_strength_ps)
+
+        self.lbl_rail_info = QLabel("")
+        self.lbl_rail_info.setObjectName("Muted")
+        self.lbl_rail_info.setWordWrap(True)
+        self.lbl_rail_info.setStyleSheet("font-size: 11px;")
+        card.body.addWidget(self.lbl_rail_info)
 
         brow = QHBoxLayout()
         brow.setContentsMargins(0, 2, 0, 0)
         brow.setSpacing(8)
-        self.btn_redraw = QPushButton("在画面中重画")
+        self.btn_auto_locate = QPushButton("自动寻边")
+        self.btn_auto_locate.setObjectName("GhostBtn")
+        self.btn_auto_locate.setMinimumHeight(32)
+        self.btn_auto_locate.setCursor(Qt.PointingHandCursor)
+        self.btn_auto_locate.setToolTip("在当前画面的测量带内自动寻找最强的一对边界（按当前对比模式），并把两条把手吸附过去；之后再自动捕捉或固定卡尺都可以")
+        self.btn_auto_locate.clicked.connect(self._on_auto_locate_clicked)
+        brow.addWidget(self.btn_auto_locate, 2)
+        self.btn_redraw = QPushButton("重画")
         self.btn_redraw.setObjectName("GhostBtn")
         self.btn_redraw.setCheckable(True)
         self.btn_redraw.setMinimumHeight(32)
         self.btn_redraw.setCursor(Qt.PointingHandCursor)
-        self.btn_redraw.setToolTip("激活后在画面中按住拖动，直接画出新的测量区间")
+        self.btn_redraw.setToolTip("激活后在画面中按住拖动，直接画出新的测量区间（Esc 取消）")
         self.btn_redraw.clicked.connect(self._on_redraw_clicked)
         brow.addWidget(self.btn_redraw, 2)
         self.btn_rail_reset = QPushButton("重置")
@@ -622,6 +664,7 @@ class WorkbenchPage(QWidget):
         self.image_view.clear_frame("未连接输入设备",
                                     "在左侧选择输入源并点击「连接并开始」，或选择“合成演示”体验完整流程")
         self._set_capture_enabled(False)
+        self._set_rail_enabled(False)
         self.roi_select.setEnabled(False)
         self.btn_stream.setEnabled(False)
         self.btn_stream.setText("开始取流")
@@ -841,6 +884,8 @@ class WorkbenchPage(QWidget):
         self._last_hist = None
         self._base_px = None
         self._base_auto = True
+        self._miss_frames = 0
+        self._last_auto_threshold = 0.0
         self._lock_ok = 0
         self._lock_total = 0
         self._lock_clock = deque(maxlen=1200)
@@ -1039,6 +1084,7 @@ class WorkbenchPage(QWidget):
         self._last_hist = None
         self._base_px = None
         self._base_auto = True
+        self._miss_frames = 0
         self._lock_ok = 0
         self._lock_total = 0
         self._lock_clock = deque(maxlen=1200)
@@ -1228,11 +1274,38 @@ class WorkbenchPage(QWidget):
             self._syncing = False
 
     def _set_rail_enabled(self, on: bool) -> None:
-        for w in (self.seg_axis, self.seg_polarity, self.sw_rail_enabled, self.sw_rail_track,
-                  self.btn_redraw, self.btn_rail_reset):
-            w.setEnabled(on)
-        for ps in (self.band_ps, self.search_ps, self.smooth_ps, self.min_strength_ps):
-            ps.set_ui_enabled(on)
+        """Remember whether a rail may be edited (connected) and apply control states."""
+        self._rail_ui_on = bool(on)
+        self._refresh_rail_mode()
+
+    def _refresh_rail_mode(self) -> None:
+        """Enable / disable rail controls according to connection, capture mode and threshold mode."""
+        rail = self._rail
+        base = bool(getattr(self, "_rail_ui_on", False))
+        if rail is None:
+            return
+        on = bool(base and rail.enabled)
+        det = bool(on and rail.detect)
+        try:
+            self.sw_rail_enabled.setEnabled(base)
+            self.seg_axis.setEnabled(base)
+            self.btn_rail_reset.setEnabled(base)
+            self.seg_detect.setEnabled(on)
+            self.btn_redraw.setEnabled(on)
+            self.btn_auto_locate.setEnabled(bool(on and self._connected))
+            self.sw_rail_track.setEnabled(det)
+            self.seg_polarity.setEnabled(det)
+            self.seg_threshold.setEnabled(det)
+            self.band_ps.set_ui_enabled(on)
+            self.search_ps.set_ui_enabled(det)
+            self.smooth_ps.set_ui_enabled(det)
+            self.min_strength_ps.set_ui_enabled(bool(det and not rail.auto_threshold))
+            if not rail.auto_threshold:
+                self.min_strength_ps.set_tooltip("手动阈值：可拖动滑尺或直接输入数值；低于该梯度的边缘判为未锁定")
+            else:
+                self.min_strength_ps.set_tooltip("自动阈值（只读显示）：按当前帧梯度噪声 4 × MAD 实时估算；切到「手动阈值」后可自行输入")
+        except Exception:
+            pass
 
     def _queue_param(self, name: str, value: Any) -> None:
         if self._syncing or not self._connected or self._worker is None:
@@ -1539,6 +1612,9 @@ class WorkbenchPage(QWidget):
                 "smooth_sigma": float(self._rail.smooth),
                 "min_strength": float(self._rail.min_strength),
                 "auto_track": bool(self._rail.track),
+                "auto_capture": bool(self._rail.detect),
+                "auto_threshold": bool(self._rail.auto_threshold),
+                "threshold_mode": "auto" if self._rail.auto_threshold else "manual",
                 "frame_width": int(self._rail_size[0]),
                 "frame_height": int(self._rail_size[1]),
                 "px_per_mm": ppm,
@@ -1723,17 +1799,48 @@ class WorkbenchPage(QWidget):
         self.hist_view.set_data(hist, lo, hi, self._enhance, mean)
 
         # ---- edges + self-tracking virtual micrometer --------------------
-        if rail.enabled:
+        recaptured = False
+        if rail.enabled and rail.detect:
             res = detect_edges(gray, rail)
             if res.ok:
                 follow_edges(rail, res, ANALYSIS_ALPHA)
                 rail.clamp(w, h)
+                self._miss_frames = 0
+            elif rail.track:
+                # Lost lock for a few frames in a row: try a widened, sanity-gated
+                # re-acquisition once every 3 frames while following is enabled.
+                self._miss_frames += 1
+                if self._miss_frames >= 3 and self._miss_frames % 3 == 0:
+                    rq = reacquire_edges(gray, rail)
+                    if rq.ok:
+                        rail.a1, rail.a2 = float(rq.left), float(rq.right)
+                        rail.clamp(w, h)
+                        res = rq
+                        self._miss_frames = 0
+                        recaptured = True
+                        self._sync_rail_controls()
+        elif rail.enabled:
+            # Fixed caliper: no edge detection, the ruler itself is the measurement.
+            left, right = sorted((float(rail.a1), float(rail.a2)))
+            prof, grad, _n = profile_for_rail(gray, rail)
+            res = EdgeResult(ok=True, left=left, right=right, width=right - left, message="固定卡尺",
+                             profile=prof if prof is not None else np.empty(0, np.float32),
+                             grad=grad if grad is not None else np.empty(0, np.float32))
+            self._miss_frames = 0
         else:
             res = EdgeResult(message="测量轨已关闭")
         self._res = res
+        if rail.enabled and rail.detect and rail.auto_threshold and res.threshold > 0:
+            self._last_auto_threshold = float(res.threshold)
+            try:
+                self.min_strength_ps.set_value(min(50.0, max(0.1, float(res.threshold))))
+            except Exception:
+                pass
 
         now = time.monotonic()
         ok = bool(res.ok and math.isfinite(res.width) and res.width > 0.0)
+        if recaptured and ok:
+            toast(self.window(), "info", "已自动重捕边缘", f"边缘重新锁定 · 宽度 {res.width:.2f} px", 2200)
         width = float(res.width) if ok else float("nan")
         # first valid measurement becomes the baseline while in auto mode
         if ok and self._base_px is None and self._base_auto:
@@ -1872,6 +1979,7 @@ class WorkbenchPage(QWidget):
         self.tile_gray._value_label.setText("—")
         self.tile_grad._value_label.setText("—")
         self.pill_meas.set("等待画面" if self._connected else "未开始", "muted")
+        self.lbl_rail_info.setText("")
 
     def _update_readout_ui(self, res: EdgeResult, mean: float, lock_rate: float, min_strength: float, ppm: float) -> None:
         ok = bool(res.ok and math.isfinite(res.width))
@@ -1885,7 +1993,10 @@ class WorkbenchPage(QWidget):
                 detail += f"  ·  {res.width / ppm:.3f} mm"
             self.lbl_edges.setText(detail)
             self.lbl_edges.setStyleSheet(f"color: {theme.TEXT_2};")
-            self.pill_meas.set("锁定", "ok")
+            if rail is not None and not rail.detect:
+                self.pill_meas.set("固定卡尺", "info")
+            else:
+                self.pill_meas.set("锁定", "ok")
         else:
             self.lbl_width.setText("—")
             self.lbl_unit.setText("px")
@@ -1896,10 +2007,40 @@ class WorkbenchPage(QWidget):
                 self.pill_meas.set("已关闭", "muted")
             else:
                 self.pill_meas.set("未锁定", "warn")
+        self._update_rail_info(res, ok)
         self._show_swell_now()
         self.tile_lock._value_label.setText(f"{lock_rate * 100.0:.0f}%" if math.isfinite(lock_rate) else "—")
         self.tile_gray._value_label.setText(f"{mean:.1f}")
         self.tile_grad._value_label.setText(f"{min_strength:.2f}" if math.isfinite(min_strength) else "—")
+
+    def _update_rail_info(self, res: EdgeResult, ok: bool) -> None:
+        """One-line explanation of what the rail is doing right now."""
+        try:
+            rail = self._rail
+            if rail is None:
+                self.lbl_rail_info.setText("")
+                return
+            if not rail.enabled:
+                self.lbl_rail_info.setText("测量已暂停：打开「启用测量」恢复。")
+                return
+            if not rail.detect:
+                self.lbl_rail_info.setText("固定卡尺：不检测边缘，宽度 = 两把手间距（可拖动把手或自动寻边后再微调）。")
+                return
+            thr = f"自动阈值 {res.threshold:.2f}" if rail.auto_threshold else f"手动阈值 {rail.min_strength:.2f}"
+            if ok:
+                pol = "暗样品" if res.polarity_used == "dark" else ("亮样品" if res.polarity_used == "bright" else "")
+                if pol:
+                    tag = ("自动识别 · " if rail.polarity == "auto" else "") + pol
+                    self.lbl_rail_info.setText(f"{thr}  ·  {tag}")
+                else:
+                    self.lbl_rail_info.setText(thr)
+            else:
+                extra = ""
+                if rail.track:
+                    extra = " · 连续失锁将自动扩大搜索重捕" if self._miss_frames < 3 else " · 正在尝试自动重捕…"
+                self.lbl_rail_info.setText(f"{thr}  ·  {res.message or '未锁定'}{extra}")
+        except Exception:
+            pass
 
     def _write_session_row(self, now: float, gray: np.ndarray, res: EdgeResult, ok: bool,
                            width: float, swell: Optional[float], mm: Optional[float], mean: float, ppm: float) -> None:
@@ -1923,6 +2064,7 @@ class WorkbenchPage(QWidget):
             "locked": 1 if ok else 0,
             "strength_left": round(float(res.strength_l), 4) if ok else nan,
             "strength_right": round(float(res.strength_r), 4) if ok else nan,
+            "threshold": round(float(res.threshold), 4) if (ok and float(res.threshold or 0.0) > 0) else nan,
             "mean_gray": round(float(mean), 3),
             "fps": round(float(st.get("fps", 0.0) or 0.0), 2),
             "exposure_us": state.get("ExposureTime", ""),
@@ -1945,7 +2087,10 @@ class WorkbenchPage(QWidget):
         self._syncing_rail = True
         try:
             self.seg_axis.set_current(rail.axis)
-            self.seg_polarity.set_current("bright" if rail.polarity == "bright" else "dark")
+            pol = rail.polarity if rail.polarity in ("auto", "dark", "bright") else "auto"
+            self.seg_polarity.set_current(pol)
+            self.seg_detect.set_current("auto" if rail.detect else "fixed")
+            self.seg_threshold.set_current("auto" if rail.auto_threshold else "manual")
             for sw, val in ((self.sw_rail_enabled, rail.enabled), (self.sw_rail_track, rail.track)):
                 sw.blockSignals(True)
                 sw.setChecked(bool(val))
@@ -1953,11 +2098,15 @@ class WorkbenchPage(QWidget):
             self.band_ps.set_value(float(rail.band))
             self.search_ps.set_value(float(rail.search))
             self.smooth_ps.set_value(float(rail.smooth))
-            self.min_strength_ps.set_value(float(rail.min_strength))
+            if rail.auto_threshold and self._last_auto_threshold > 0:
+                self.min_strength_ps.set_value(min(50.0, max(0.1, float(self._last_auto_threshold))))
+            else:
+                self.min_strength_ps.set_value(float(rail.min_strength))
         except Exception:
             pass
         finally:
             self._syncing_rail = was
+        self._refresh_rail_mode()
 
     def _persist_rail_now(self) -> None:
         self._persist_timer.stop()
@@ -1978,6 +2127,7 @@ class WorkbenchPage(QWidget):
                 "band": float(rail.band), "search": float(rail.search),
                 "smooth": float(rail.smooth), "min_strength": float(rail.min_strength),
                 "enabled": bool(rail.enabled), "track": bool(rail.track),
+                "detect": bool(rail.detect), "auto_threshold": bool(rail.auto_threshold),
             })
             self.settings["rail"] = cfg
             self._save_settings()
@@ -2011,6 +2161,7 @@ class WorkbenchPage(QWidget):
         rail = rail_from_config(cfg, w, h)
         self._rail = rail
         self._res = None
+        self._miss_frames = 0
         self._sync_rail_controls()
         self._persist_rail_params_now()
         # Changing the measured axis changes the meaning of the baseline.
@@ -2034,9 +2185,70 @@ class WorkbenchPage(QWidget):
     def _on_polarity_changed(self, key: str) -> None:
         if self._syncing_rail or self._rail is None:
             return
-        self._rail.polarity = "bright" if key == "bright" else "dark"
+        self._rail.polarity = key if key in ("auto", "dark", "bright") else "auto"
         self._res = None
+        self._miss_frames = 0
         self._persist_rail_params_now()
+
+    def _on_detect_changed(self, key: str) -> None:
+        if self._syncing_rail or self._rail is None:
+            return
+        want = key != "fixed"
+        if self._rail.detect == want:
+            self._refresh_rail_mode()
+            return
+        self._rail.detect = want
+        self._res = None
+        self._miss_frames = 0
+        self._refresh_rail_mode()
+        self._persist_rail_params_now()
+
+    def _on_threshold_mode_changed(self, key: str) -> None:
+        if self._syncing_rail or self._rail is None:
+            return
+        want_auto = key != "manual"
+        if self._rail.auto_threshold == want_auto:
+            self._refresh_rail_mode()
+            return
+        if not want_auto:
+            # Seed the manual threshold with the last auto value for a smooth hand-over.
+            last = float(self._last_auto_threshold or 0.0)
+            if last > 0:
+                self._rail.min_strength = float(min(50.0, max(0.1, round(last, 1))))
+            self._syncing_rail = True
+            try:
+                self.min_strength_ps.set_value(float(self._rail.min_strength))
+            finally:
+                self._syncing_rail = False
+        self._rail.auto_threshold = want_auto
+        self._res = None
+        self._refresh_rail_mode()
+        self._persist_rail_params_now()
+
+    def _on_auto_locate_clicked(self) -> None:
+        """Snap the two handles onto the strongest edge pair visible in the band."""
+        rail = self._rail
+        if rail is None or not self._connected or self._last_gray is None:
+            toast(self.window(), "warn", "尚无可用画面", "请先连接输入源并等待出现画面，再使用「自动寻边」。", 2800)
+            return
+        try:
+            res = snap_edges(self._last_gray, rail)
+        except Exception as e:
+            toast(self.window(), "error", "自动寻边失败", str(e), 3600)
+            return
+        if not res.ok:
+            toast(self.window(), "warn", "未找到成对边界",
+                  f"{res.message}。请确认测量带覆盖样品、对比模式正确，或改用手动阈值 / 重画测量带。", 3600)
+            return
+        rail.a1, rail.a2 = float(res.left), float(res.right)
+        if self._rail_size[0] > 0:
+            rail.clamp(*self._rail_size)
+        self._miss_frames = 0
+        self._sync_rail_controls()
+        self._persist_rail_geometry_now()
+        pol = "暗样品" if res.polarity_used == "dark" else "亮样品"
+        toast(self.window(), "ok", "已自动寻边",
+              f"L {res.left:.2f} · R {res.right:.2f} · 宽度 {res.width:.2f} px · {pol}（阈值 {res.threshold:.2f}）", 2800)
 
     def _on_rail_enabled_changed(self, checked: bool) -> None:
         if self._syncing_rail or self._rail is None:
@@ -2044,18 +2256,23 @@ class WorkbenchPage(QWidget):
         self._rail.enabled = bool(checked)
         if not checked:
             self._res = None
+        self._miss_frames = 0
+        self._refresh_rail_mode()
         self._persist_rail_params_now()
 
     def _on_rail_track_changed(self, checked: bool) -> None:
         if self._syncing_rail or self._rail is None:
             return
         self._rail.track = bool(checked)
+        self._miss_frames = 0
         self._persist_rail_params_now()
 
     def _on_rail_edited(self, kind: str) -> None:
         rail = self._rail
         if rail is None:
             return
+        if kind in ("handles", "move", "draw", "band"):
+            self._miss_frames = 0
         if kind == "band":
             self._syncing_rail = True
             try:
@@ -2088,7 +2305,9 @@ class WorkbenchPage(QWidget):
             self.btn_redraw.blockSignals(True)
             self.btn_redraw.setChecked(bool(armed))
             self.btn_redraw.blockSignals(False)
-            self.btn_redraw.setText("取消重画（Esc）" if armed else "在画面中重画")
+            self.btn_redraw.setText("取消重画" if armed else "重画")
+            self.btn_redraw.setToolTip("正在重画：在画面上按住拖动即可画出新的测量区间（Esc 取消）" if armed
+                                       else "激活后在画面中按住拖动，直接画出新的测量区间（Esc 取消）")
         except Exception:
             pass
 
@@ -2116,9 +2335,11 @@ class WorkbenchPage(QWidget):
             "band": DEFAULT_RAIL["band"], "search": DEFAULT_RAIL["search"],
             "axis": cur.axis, "polarity": cur.polarity, "track": cur.track, "enabled": cur.enabled,
             "smooth": cur.smooth, "min_strength": cur.min_strength,
+            "detect": cur.detect, "auto_threshold": cur.auto_threshold,
         })
         self._rail = rail_from_config(cfg, w, h)
         self._res = None
+        self._miss_frames = 0
         self.image_view.set_draw_armed(False)
         self._sync_rail_controls()
         self._persist_rail_geometry_now()

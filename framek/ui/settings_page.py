@@ -11,9 +11,10 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QPushButton, QScrollArea, QSizePolicy,
                                QVBoxLayout, QWidget)
 
-from .. import APP_NAME, APP_NAME_CN, __version__, security, theme
+from .. import APP_NAME, APP_NAME_CN, REPO_URL, __version__, security, theme
 from ..cameras import backend_diagnostics
-from ..paths import DEFAULT_SESSIONS_DIR, GENTL_DIR, PIN_SOURCE_FILE, sessions_dir
+from ..paths import (DEFAULT_SESSIONS_DIR, GENTL_DIR, PIN_SOURCE_FILE, find_manual,
+                     sessions_dir)
 from ..widgets import (BrandMark, Card, ParamSlider, Pill, SelectButton,
                        StatusDot, divider, make_switch, muted, toast)
 from .dialogs import ChangePinDialog, confirm
@@ -266,8 +267,9 @@ class SettingsPage(QWidget):
         slogan = QLabel(f"v{__version__}  ·  Every frame, a measurement.")
         slogan.setStyleSheet(f"color: {theme.ACCENT_HI}; font-size: 12px; font-weight: 600;")
         tbox.addWidget(slogan)
-        desc = QLabel("面向溶胀 / 变形原位观测的 PIN 门禁测量工作站：统一接入工业相机，自跟踪虚拟千分尺实时量宽，"
-                      "溶胀趋势、事件标记、原始快照与 CSV 时序构成可复核的证据链。")
+        desc = QLabel("面向原位光学观测与溶胀 / 形变测量的 PIN 门禁测量工作站：统一接入工业相机，"
+                      "自跟踪虚拟千分尺实时量宽（自动 / 固定卡尺、自动 / 手动阈值），"
+                      "趋势、事件标记、原始快照与 CSV 时序构成可复核的证据链。")
         desc.setObjectName("Muted")
         desc.setWordWrap(True)
         tbox.addWidget(desc)
@@ -279,8 +281,8 @@ class SettingsPage(QWidget):
         grid.setSpacing(10)
         cols = [
             ("相机后端", "大恒 Galaxy SDK · 海康机器人 MVS<br>通用 GenTL / GenICam（Harvesters）<br>UVC / OpenCV · 图像与视频文件 · 合成演示"),
-            ("技术栈", "PySide6 · PySide6-Fluent-Widgets<br>pyqtgraph · OpenCV · NumPy<br>Harvesters · GenICam · PyInstaller"),
-            ("许可与声明", "MIT License<br>合成演示数据始终标注“非实测”<br>厂商 SDK 不随应用分发，需单独安装"),
+            ("技术栈", "PySide6 · PySide6-Fluent-Widgets<br>pyqtgraph · OpenCV · NumPy<br>Harvesters · GenICam · PyInstaller · Inno Setup"),
+            ("许可与声明", "GPL-3.0-or-later 开源许可<br>合成演示数据始终标注“非实测”<br>厂商 SDK 不随应用分发，需单独安装"),
         ]
         for title, body in cols:
             col = QVBoxLayout()
@@ -296,7 +298,42 @@ class SettingsPage(QWidget):
             col.addWidget(b)
             grid.addLayout(col, 1)
         card.body.addLayout(grid)
+        links = QHBoxLayout()
+        links.setContentsMargins(0, 2, 0, 0)
+        links.setSpacing(8)
+        self.btn_manual = QPushButton("使用说明书")
+        self.btn_manual.setObjectName("GhostBtn")
+        self.btn_manual.setMinimumHeight(32)
+        self.btn_manual.setCursor(Qt.PointingHandCursor)
+        self.btn_manual.setToolTip("打开随程序附带的使用说明书（离线）；未找到时打开 GitHub 上的在线版本")
+        self.btn_manual.clicked.connect(self._open_manual)
+        links.addWidget(self.btn_manual)
+        self.btn_github = QPushButton("GitHub 项目主页")
+        self.btn_github.setObjectName("GhostBtn")
+        self.btn_github.setMinimumHeight(32)
+        self.btn_github.setCursor(Qt.PointingHandCursor)
+        self.btn_github.setToolTip(REPO_URL)
+        self.btn_github.clicked.connect(self._open_repo)
+        links.addWidget(self.btn_github)
+        links.addStretch(1)
+        card.body.addLayout(links)
         return card
+
+    def _open_manual(self) -> None:
+        try:
+            p = find_manual()
+            url = QUrl.fromLocalFile(str(p)) if p is not None else QUrl(f"{REPO_URL}/blob/main/docs/MANUAL.md")
+            if not QDesktopServices.openUrl(url):
+                toast(self.window(), "warn", "无法打开说明书", str(p) if p is not None else url.toString(), 3200)
+        except Exception as e:
+            toast(self.window(), "warn", "无法打开说明书", str(e), 3200)
+
+    def _open_repo(self) -> None:
+        try:
+            if not QDesktopServices.openUrl(QUrl(REPO_URL)):
+                toast(self.window(), "warn", "无法打开浏览器", REPO_URL, 3200)
+        except Exception as e:
+            toast(self.window(), "warn", "无法打开浏览器", str(e), 3200)
 
     # ================================================================== #
     # Values / saving

@@ -111,8 +111,8 @@ class ProfileView(QWidget):
             p.drawText(QPointF(tx, H - 5), label)
             tick += step
 
-        # search windows
-        if rail.enabled:
+        # search windows (only when automatic edge capture is enabled)
+        if rail.enabled and rail.detect:
             (l0, l1), (r0, r1) = rail_extent(rail, n)
             for a, b in ((l0, l1), (r0, r1)):
                 xa, xb = xm(a), xm(b)
@@ -177,6 +177,15 @@ class ProfileView(QWidget):
                 p.drawPath(gp)
                 p.setPen(QPen(_col(theme.VIOLET, 60), 1.0, Qt.DotLine))
                 p.drawLine(QPointF(L, mid), QPointF(L + pw, mid))
+                # gradient threshold band (±threshold in the same symmetric scale)
+                thr = float(getattr(res, "threshold", 0.0) or 0.0)
+                if rail.enabled and rail.detect and thr > 0:
+                    dy = min(amp, (thr / gmax) * amp)
+                    p.setPen(QPen(_col(theme.AMBER, 120), 1.0, Qt.DashLine))
+                    if mid - dy >= T:
+                        p.drawLine(QPointF(L, mid - dy), QPointF(L + pw, mid - dy))
+                    if mid + dy <= T + ph:
+                        p.drawLine(QPointF(L, mid + dy), QPointF(L + pw, mid + dy))
 
         # edges
         f_edge = theme.num_font(10, QFont.DemiBold)

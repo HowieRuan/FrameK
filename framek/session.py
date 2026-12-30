@@ -15,7 +15,8 @@ import numpy as np
 
 CSV_FIELDS = [
     "elapsed_s", "time_iso", "width_px", "width_mm", "swelling_pct", "left_px", "right_px",
-    "locked", "strength_left", "strength_right", "mean_gray", "fps", "exposure_us", "gain_db", "note",
+    "locked", "strength_left", "strength_right", "threshold", "mean_gray", "fps",
+    "exposure_us", "gain_db", "note",
 ]
 
 

@@ -44,7 +44,7 @@ SDK_ROOT = Path(os.environ.get("GALAXY_GENICAM_ROOT", r"C:\Program Files\Daheng 
 
 DEFAULT_RAIL: Dict[str, Any] = {
     "axis": "h",
-    "polarity": "dark",
+    "polarity": "auto",
     "band": 80.0,
     "search": 24.0,
     "smooth": 1.5,
@@ -54,6 +54,8 @@ DEFAULT_RAIL: Dict[str, Any] = {
     "center_frac": 0.5,
     "enabled": True,
     "track": True,
+    "detect": True,
+    "auto_threshold": True,
 }
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -103,3 +105,14 @@ def sessions_dir(settings: Dict[str, Any] | None = None) -> Path:
     p = Path(custom) if custom else DEFAULT_SESSIONS_DIR
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def find_manual() -> Path | None:
+    """Locate the offline user manual: bundled copy first, then the repo docs/ folder."""
+    for p in (ROOT / "使用说明书.md", ROOT / "docs" / "MANUAL.md"):
+        try:
+            if p.is_file():
+                return p
+        except Exception:
+            continue
+    return None

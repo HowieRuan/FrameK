@@ -13,7 +13,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from framek.analysis import (AXIS_H, AXIS_V, Rail, detect_edges, follow_edges,
-                                 make_rail, rail_extent, rail_from_config, rail_to_config)
+                             make_rail, rail_extent, rail_from_config, rail_to_config,
+                             reacquire_edges, snap_edges)
 
 RNG = np.random.default_rng(7)
 
@@ -155,6 +156,124 @@ class TestRailConfig(unittest.TestCase):
         self.assertLessEqual(rail.center, 479.0)
         self.assertLessEqual(rail.band, 480.0)
         self.assertLessEqual(rail.search, 200.0)
+
+
+class TestSmartEdges(unittest.TestCase):
+    def test_auto_polarity_picks_dark_and_bright(self):
+        for pol, kw in (("dark", {}), ("bright", {"bg": 230.0, "fg": 20.0})):
+            img = synthetic(300, 640, 200.3, 420.7, polarity=pol, **kw)
+            rail = Rail(axis=AXIS_H, a1=195.0, a2=425.0, center=150.0, band=80.0,
+                        polarity="auto", search=20.0)
+            res = detect_edges(img, rail)
+            self.assertTrue(res.ok, res.message)
+            self.assertEqual(res.polarity_used, pol)
+            self.assertAlmostEqual(res.width, 420.7 - 200.3, delta=0.2)
+            self.assertEqual(res.message, "锁定")
+
+    def test_auto_threshold_rejects_noise_manual_can_override(self):
+        rng = np.random.default_rng(3)
+        yy, xx = np.mgrid[0:240, 0:640]
+        noise = np.clip(120 + 8 * np.sin(xx / 37.0) + 6 * np.sin(yy / 23.0)
+                        + rng.normal(0, 4, size=(240, 640)), 0, 255).astype(np.uint8)
+        auto = Rail(axis=AXIS_H, a1=120.0, a2=520.0, center=120.0, band=80.0,
+                    polarity="auto", search=60.0, auto_threshold=True)
+        res = detect_edges(noise, auto)
+        self.assertFalse(res.ok, "noise-only profile must not lock with auto threshold")
+        self.assertEqual(res.message, "边缘对比度不足")
+        self.assertGreaterEqual(res.threshold, 1.0)
+        self.assertGreaterEqual(res.threshold, min(res.strength_l, res.strength_r))
+
+        manual = Rail(axis=AXIS_H, a1=120.0, a2=520.0, center=120.0, band=80.0,
+                      polarity="auto", search=60.0, auto_threshold=False, min_strength=0.05)
+        res2 = detect_edges(noise, manual)
+        # The manual threshold is deliberately far below the noise: detection
+        # obeys the user's choice instead of silently overriding it.
+        self.assertEqual(res2.threshold, 0.05)
+        self.assertTrue(res2.ok)
+
+    def test_auto_threshold_scales_with_noise(self):
+        clean = synthetic(300, 640, 200.0, 420.0, noise=0.0)
+        noisy = synthetic(300, 640, 200.0, 420.0, noise=12.0, seed=11)
+        def run(img, auto):
+            rail = Rail(axis=AXIS_H, a1=200.0, a2=420.0, center=150.0, band=80.0,
+                        polarity="dark", search=20.0, auto_threshold=auto, min_strength=1.0)
+            return detect_edges(img, rail)
+        c_auto = run(clean, True)
+        c_manual = run(clean, False)
+        n_auto = run(noisy, True)
+        self.assertTrue(c_auto.ok and n_auto.ok)
+        self.assertAlmostEqual(c_auto.threshold, 1.0, places=6)   # quiet floor
+        self.assertAlmostEqual(c_manual.threshold, 1.0, places=6)
+        self.assertGreater(n_auto.threshold, 1.0)                 # adapts to noise
+        self.assertAlmostEqual(n_auto.width, 220.0, delta=0.6)
+
+    def test_snap_edges_from_arbitrary_rail(self):
+        img = synthetic(400, 800, 310.4, 560.6, noise=2.0, seed=5)
+        rail = Rail(axis=AXIS_H, a1=120.0, a2=680.0, center=200.0, band=100.0,
+                    polarity="auto", search=10.0)
+        snap = snap_edges(img, rail)
+        self.assertTrue(snap.ok, snap.message)
+        self.assertEqual(snap.polarity_used, "dark")
+        self.assertAlmostEqual(snap.left, 310.4, delta=0.4)
+        self.assertAlmostEqual(snap.right, 560.6, delta=0.4)
+        self.assertAlmostEqual(snap.width, 250.2, delta=0.4)
+
+        bright = synthetic(400, 800, 220.2, 480.3, polarity="bright", bg=230.0, fg=20.0)
+        snap_b = snap_edges(bright, Rail(axis=AXIS_H, a1=100.0, a2=700.0, center=200.0,
+                                         band=80.0, polarity="auto"))
+        self.assertTrue(snap_b.ok, snap_b.message)
+        self.assertEqual(snap_b.polarity_used, "bright")
+        self.assertAlmostEqual(snap_b.left, 220.2, delta=0.4)
+        # manual polarity is respected: asking for "dark" on a bright bar fails
+        snap_wrong = snap_edges(bright, Rail(axis=AXIS_H, a1=100.0, a2=700.0, center=200.0,
+                                             band=80.0, polarity="dark"))
+        self.assertFalse(snap_wrong.ok)
+        flat = snap_edges(np.full((200, 400), 128, np.uint8),
+                          Rail(axis=AXIS_H, a1=100.0, a2=300.0, center=100.0, band=60.0))
+        self.assertFalse(flat.ok)
+
+    def test_reacquire_recovers_after_jump_and_guards_width(self):
+        rail = Rail(axis=AXIS_H, a1=200.0, a2=400.0, center=150.0, band=80.0,
+                    search=12.0, polarity="auto", track=True)
+        for k in range(20):
+            frame = synthetic(300, 640, 200.0 - k, 400.0 + 2.0 * k)
+            res = detect_edges(frame, rail)
+            self.assertTrue(res.ok, (k, res.message))
+            self.assertTrue(follow_edges(rail, res, 0.25))
+        jumped = synthetic(300, 640, 140.0, 470.0)       # far outside ±search
+        lost = detect_edges(jumped, rail)
+        self.assertFalse(lost.ok)
+        rq = reacquire_edges(jumped, rail)
+        self.assertTrue(rq.ok, rq.message)
+        self.assertEqual(rq.message, "自动重捕")
+        self.assertAlmostEqual(rq.width, 330.0, delta=0.5)
+        # A pair whose width jumped far outside the nominal ruler (160 px from
+        # an 80 px rail) is rejected even though both edges were found.
+        narrow = Rail(axis=AXIS_H, a1=280.0, a2=360.0, center=150.0, band=80.0,
+                      search=12.0, polarity="dark", track=True)
+        wider = synthetic(300, 640, 240.0, 400.0)
+        bad = reacquire_edges(wider, narrow)
+        self.assertFalse(bad.ok)
+        self.assertIn("宽度突变", bad.message)
+        # edges outside even the widened windows simply fail to re-acquire
+        tiny = synthetic(300, 640, 300.0, 322.0)
+        missed = reacquire_edges(tiny, rail)
+        self.assertFalse(missed.ok)
+
+    def test_config_round_trip_new_fields(self):
+        rail = rail_from_config({"polarity": "auto", "detect": False, "auto_threshold": False,
+                                 "min_strength": 7.5}, 640, 480)
+        self.assertEqual(rail.polarity, "auto")
+        self.assertFalse(rail.detect)
+        self.assertFalse(rail.auto_threshold)
+        self.assertEqual(rail.min_strength, 7.5)
+        cfg = rail_to_config(rail, 640, 480)
+        self.assertEqual(cfg["polarity"], "auto")
+        self.assertIs(cfg["detect"], False)
+        self.assertIs(cfg["auto_threshold"], False)
+        default = rail_from_config({}, 640, 480)
+        self.assertTrue(default.detect and default.auto_threshold)
+        self.assertEqual(default.polarity, "auto")
 
 
 if __name__ == "__main__":

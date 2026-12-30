@@ -9,3 +9,4 @@ UVC and media files).
 __version__ = "1.0.0"
 APP_NAME = "FrameK"
 APP_NAME_CN = "原位观测工作站"
+REPO_URL = "https://github.com/HowieRuan/FrameK"

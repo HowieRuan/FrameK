@@ -489,8 +489,8 @@ class ImageView(QWidget):
             cx = ox + (rail.center + 0.5) * s
             p.drawLine(QPointF(cx, img_rect.top()), QPointF(cx, img_rect.bottom()))
 
-        # search windows
-        if enabled and rail.search > 0:
+        # search windows (only when automatic edge capture is enabled)
+        if enabled and rail.detect and rail.search > 0:
             a1, a2 = sorted((rail.a1, rail.a2))
             ext = (iw - 1.0) if horiz else (ih - 1.0)
             s_eff = min(float(rail.search), max(2.0, (a2 - a1) - 2.5))

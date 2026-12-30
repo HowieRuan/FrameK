@@ -11,13 +11,24 @@ No Qt imports here so the algorithm can be unit-tested headlessly.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional, Tuple
 
 import numpy as np
 
 AXIS_H = "h"   # horizontal rail: profile along x, measures left/right width
 AXIS_V = "v"   # vertical rail: profile along y, measures top/bottom height
+
+POLARITY_AUTO = "auto"
+POLARITY_DARK = "dark"
+POLARITY_BRIGHT = "bright"
+POLARITIES = (POLARITY_AUTO, POLARITY_DARK, POLARITY_BRIGHT)
+
+# Automatic edge-contrast threshold: robust noise scale of the gradient profile.
+# sigma = 1.4826 * MAD (median absolute deviation); threshold = max(1.0, k * sigma).
+# k = 4 keeps random noise peaks out while staying far below real edge gradients.
+AUTO_THRESHOLD_K = 4.0
+AUTO_THRESHOLD_FLOOR = 1.0
 
 
 @dataclass
@@ -31,6 +42,8 @@ class EdgeResult:
     profile: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
     grad: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
     message: str = ""
+    threshold: float = 0.0          # gradient threshold that was applied on this frame
+    polarity_used: str = ""         # "dark" / "bright" actually used for this frame
 
 
 @dataclass
@@ -50,10 +63,12 @@ class Rail:
     band: float = 80.0
     search: float = 18.0
     smooth: float = 1.5
-    polarity: str = "dark"     # "dark": sample darker than background
-    min_strength: float = 1.0
+    polarity: str = POLARITY_DARK  # "dark" / "bright" / "auto" (pick the stronger valid pair)
+    min_strength: float = 1.0      # manual gradient threshold (used when auto_threshold is False)
     enabled: bool = True
     track: bool = True          # continuously re-centre the search windows on the edges
+    detect: bool = True         # True = find edges every frame; False = fixed caliper (ruler width is the result)
+    auto_threshold: bool = True # True = noise-adaptive threshold; False = manual min_strength
 
     @property
     def p1(self) -> Tuple[float, float]:
@@ -147,35 +162,28 @@ def _peak_subpixel(score: np.ndarray, lo: int, hi: int) -> Tuple[float, int, flo
     return float(k) + delta, k, peak
 
 
-def detect_edges(gray: np.ndarray, rail: Rail) -> EdgeResult:
-    """Locate the two sample edges inside the rail's search windows."""
-    if gray is None or gray.ndim != 2 or gray.size == 0:
-        return EdgeResult(message="无图像数据")
-    if not rail.enabled:
-        return EdgeResult(message="测量尺已关闭")
-    h, w = gray.shape[:2]
-    rs, cs = rail.band_slice(w, h)
-    region = gray[rs, cs]
-    if region.size == 0:
-        return EdgeResult(message="测量带超出画面")
-    # Mean profile across the strip (kept in float32 for sub-pixel precision).
-    if rail.axis == AXIS_H:
-        raw = region.astype(np.float32).mean(axis=0)
-        center_ref = w - 1.0
-    else:
-        raw = region.astype(np.float32).mean(axis=1)
-        center_ref = h - 1.0
-    n = raw.size
-    prof = _smooth_profile(raw, rail.smooth)
-    grad = np.gradient(prof).astype(np.float32)
-    res = EdgeResult(profile=prof, grad=grad)
+def _robust_grad_sigma(grad: np.ndarray) -> float:
+    """Robust noise scale of a 1-D gradient profile (1.4826 × MAD)."""
+    if grad is None or grad.size == 0:
+        return 0.0
+    med = float(np.median(grad))
+    mad = float(np.median(np.abs(grad - med)))
+    return 1.4826 * mad
 
-    c1, c2 = sorted((float(rail.a1), float(rail.a2)))
-    c1 = min(max(c1, 0.0), center_ref)
-    c2 = min(max(c2, 0.0), center_ref)
-    if c2 - c1 < 2.0:
-        res.message = "测量尺过短"
-        return res
+
+def auto_threshold_value(grad: np.ndarray) -> float:
+    """Noise-adaptive gradient threshold: ``max(1.0, 4 × robust sigma)``.
+
+    Based on the same idea as robust automatic threshold selection (RATS /
+    ImageJ auto-threshold): estimate background noise from the median absolute
+    deviation of the gradient profile instead of trusting a fixed grey-level
+    limit.  Real edges are many sigma above this floor; noise peaks are not.
+    """
+    return float(max(AUTO_THRESHOLD_FLOOR, AUTO_THRESHOLD_K * _robust_grad_sigma(grad)))
+
+
+def _search_bounds(rail: Rail, n: int, c1: float, c2: float) -> Tuple[int, int, int, int]:
+    """Pixel index bounds of the left / right search windows around c1 / c2."""
     s = max(2.0, float(rail.search))
     gap = c2 - c1
     # Leave at least 2 px between the two search windows so they cannot
@@ -187,29 +195,195 @@ def detect_edges(gray: np.ndarray, rail: Rail) -> EdgeResult:
     r_hi = int(math.ceil(c2 + s_eff))
     l_lo, l_hi = max(0, l_lo), min(n - 1, l_hi)
     r_lo, r_hi = max(0, r_lo), min(n - 1, r_hi)
+    return l_lo, l_hi, r_lo, r_hi
+
+
+def _choose_pair(modes, neg: np.ndarray, pos: np.ndarray, l_lo: int, l_hi: int,
+                r_lo: int, r_hi: int, grad: np.ndarray, thr: float, min_width: float = 1.0):
+    """Evaluate polarity candidates and return ``(mode, left, right, sl, sr, pair_ok)``.
+
+    A pair is *valid* when both peaks exist, are ordered left→right with at
+    least ``min_width`` px between them and both strengths reach ``thr``.
+    Valid pairs always beat invalid ones; among valid pairs the larger minimum
+    edge strength wins, so "auto" polarity simply compares the dark and bright
+    hypotheses on equal terms.
+    """
+    best = None
+    best_key = None
+    for mode in modes:
+        if mode == POLARITY_DARK:
+            left, kl, _ = _peak_subpixel(neg, l_lo, l_hi)
+            right, kr, _ = _peak_subpixel(pos, r_lo, r_hi)
+        else:
+            left, kl, _ = _peak_subpixel(pos, l_lo, l_hi)
+            right, kr, _ = _peak_subpixel(neg, r_lo, r_hi)
+        sl, sr = abs(float(grad[kl])), abs(float(grad[kr]))
+        pair_ok = bool(math.isfinite(left) and math.isfinite(right) and right - left >= min_width)
+        valid = bool(pair_ok and min(sl, sr) >= thr)
+        key = (1 if valid else 0, min(sl, sr))
+        if best_key is None or key > best_key:
+            best_key = key
+            best = (mode, left, right, sl, sr, pair_ok)
+    return best
+
+
+def _wanted_modes(polarity: str) -> Tuple[str, ...]:
+    if polarity in (POLARITY_DARK, POLARITY_BRIGHT):
+        return (polarity,)
+    return (POLARITY_DARK, POLARITY_BRIGHT)
+
+
+def profile_for_rail(gray: np.ndarray, rail: Rail, smooth: Optional[float] = None):
+    """Return ``(profile, gradient, axis_length)`` for the rail's band, or ``(None, None, 0)``."""
+    h, w = gray.shape[:2]
+    rs, cs = rail.band_slice(w, h)
+    region = gray[rs, cs]
+    if region.size == 0:
+        return None, None, 0
+    if rail.axis == AXIS_H:
+        raw = region.astype(np.float32).mean(axis=0)
+    else:
+        raw = region.astype(np.float32).mean(axis=1)
+    sig = rail.smooth if smooth is None else smooth
+    prof = _smooth_profile(raw, sig)
+    grad = np.gradient(prof).astype(np.float32)
+    return prof, grad, int(raw.size)
+
+
+def detect_edges(gray: np.ndarray, rail: Rail) -> EdgeResult:
+    """Locate the two sample edges inside the rail's search windows.
+
+    Polarity
+    --------
+    * ``"dark"``  : sample darker than background -> left edge is a falling
+      gradient, right edge is a rising gradient.
+    * ``"bright"``: sample brighter than background -> left rising, right falling.
+    * ``"auto"``  : both hypotheses are evaluated inside the same two search
+      windows; the valid pair with the stronger weaker-edge wins.  The mode
+      actually used is stored in ``EdgeResult.polarity_used``.
+
+    Threshold
+    ---------
+    ``rail.auto_threshold`` uses :func:`auto_threshold_value` (noise-adaptive);
+    otherwise ``rail.min_strength`` (user-defined) is applied.  The value in
+    force for this frame is always reported in ``EdgeResult.threshold``.
+    """
+    if gray is None or gray.ndim != 2 or gray.size == 0:
+        return EdgeResult(message="无图像数据")
+    if not rail.enabled:
+        return EdgeResult(message="测量轨已关闭")
+    h, w = gray.shape[:2]
+    rs, cs = rail.band_slice(w, h)
+    region = gray[rs, cs]
+    if region.size == 0:
+        return EdgeResult(message="测量带超出画面")
+    if rail.axis == AXIS_H:
+        raw = region.astype(np.float32).mean(axis=0)
+        center_ref = w - 1.0
+    else:
+        raw = region.astype(np.float32).mean(axis=1)
+        center_ref = h - 1.0
+    n = raw.size
+    prof = _smooth_profile(raw, rail.smooth)
+    grad = np.gradient(prof).astype(np.float32)
+    res = EdgeResult(profile=prof, grad=grad)
+    thr = auto_threshold_value(grad) if rail.auto_threshold else float(max(0.0, rail.min_strength))
+    res.threshold = thr
+
+    c1, c2 = sorted((float(rail.a1), float(rail.a2)))
+    c1 = min(max(c1, 0.0), center_ref)
+    c2 = min(max(c2, 0.0), center_ref)
+    if c2 - c1 < 2.0:
+        res.message = "测量尺过短"
+        return res
+    l_lo, l_hi, r_lo, r_hi = _search_bounds(rail, n, c1, c2)
     if l_hi < l_lo or r_hi < r_lo:
         res.message = "搜索范围超出画面"
         return res
 
-    sign = -1.0 if rail.polarity == "dark" else 1.0
-    # Left edge: dark sample -> strong falling gradient (negative); bright -> rising.
-    score_l = sign * grad
-    # Right edge: dark sample -> strong rising gradient (positive); bright -> falling.
-    score_r = -sign * grad
-    left, kl, pl = _peak_subpixel(score_l, l_lo, l_hi)
-    right, kr, pr = _peak_subpixel(score_r, r_lo, r_hi)
-    res.left, res.right = left, right
-    res.strength_l = abs(float(grad[kl]))
-    res.strength_r = abs(float(grad[kr]))
-    res.width = right - left
-    if not (math.isfinite(left) and math.isfinite(right)) or left >= right - 1.0:
+    neg = -grad
+    pos = grad
+    best = _choose_pair(_wanted_modes(rail.polarity), neg, pos, l_lo, l_hi, r_lo, r_hi, grad, thr)
+    if best is None:
         res.message = "未找到有效边缘"
         return res
-    if min(res.strength_l, res.strength_r) < rail.min_strength:
+    mode, left, right, sl, sr, pair_ok = best
+    res.left, res.right, res.width = left, right, right - left
+    res.strength_l, res.strength_r = sl, sr
+    res.polarity_used = mode
+    if not pair_ok or not (math.isfinite(left) and math.isfinite(right)) or left >= right - 1.0:
+        res.message = "未找到有效边缘"
+        return res
+    if min(sl, sr) < thr:
         res.message = "边缘对比度不足"
         return res
     res.ok = True
     res.message = "锁定"
+    return res
+
+
+def snap_edges(gray: np.ndarray, rail: Rail) -> EdgeResult:
+    """Auto-locate the sample's two edges along the whole measurement band.
+
+    Unlike :func:`detect_edges`, which only searches ±search around the current
+    handles, this scans the full axis for the strongest opposite-gradient pair
+    (left edge + right edge) compatible with the rail's polarity mode.  It is
+    used by the "自动寻边" button: give it a rough strip across the object and
+    the handles jump onto the real boundaries.
+    """
+    if gray is None or gray.ndim != 2 or gray.size == 0:
+        return EdgeResult(message="无图像数据")
+    prof, grad, n = profile_for_rail(gray, rail)
+    res = EdgeResult(profile=prof if prof is not None else np.empty(0, np.float32),
+                     grad=grad if grad is not None else np.empty(0, np.float32))
+    if prof is None or grad is None or n < 8:
+        res.message = "测量带超出画面"
+        return res
+    thr = auto_threshold_value(grad) if rail.auto_threshold else float(max(0.0, rail.min_strength))
+    res.threshold = thr
+    margin = min(max(2, int(math.ceil(2.0 * max(0.0, rail.smooth))) + 1), max(1, n // 4))
+    lo, hi = margin, n - 1 - margin
+    if hi - lo < 3:
+        res.message = "画面过窄，无法寻边"
+        return res
+    neg = -grad
+    pos = grad
+    best = _choose_pair(_wanted_modes(rail.polarity), neg, pos, lo, hi, lo, hi, grad, thr, min_width=3.0)
+    if best is None:
+        res.message = "未找到成对边界"
+        return res
+    mode, left, right, sl, sr, pair_ok = best
+    res.left, res.right, res.width = left, right, right - left
+    res.strength_l, res.strength_r = sl, sr
+    res.polarity_used = mode
+    if not pair_ok or not (math.isfinite(left) and math.isfinite(right)) or right - left < 3.0:
+        res.message = "未找到成对边界"
+        return res
+    if min(sl, sr) < thr:
+        res.message = "边缘对比度不足"
+        return res
+    res.ok = True
+    res.message = "已寻边"
+    return res
+
+
+def reacquire_edges(gray: np.ndarray, rail: Rail, scale: float = 4.0) -> EdgeResult:
+    """Try to recover lock after the edges jumped outside the normal search window.
+
+    Runs detection with a temporarily widened search radius and only accepts
+    the result when the new width is plausible (55 %–165 % of the current
+    handle spacing), so an unrelated object or the frame border cannot silently
+    hijack the measurement.
+    """
+    nominal_w = abs(float(rail.a2) - float(rail.a1))
+    wide = replace(rail, search=min(200.0, max(2.0, float(rail.search) * float(max(1.0, scale)))))
+    res = detect_edges(gray, wide)
+    if not res.ok:
+        return res
+    if nominal_w > 2.0 and not (0.55 * nominal_w <= res.width <= 1.65 * nominal_w):
+        return EdgeResult(message="自动重捕：宽度突变已忽略", profile=res.profile, grad=res.grad,
+                          threshold=res.threshold, polarity_used=res.polarity_used)
+    res.message = "自动重捕"
     return res
 
 
@@ -244,12 +418,15 @@ def rail_from_config(cfg: Optional[dict], width: int, height: int) -> Rail:
         a2_frac=float(cfg.get("a2_frac", 0.64)),
         center_frac=float(cfg.get("center_frac", 0.5)),
     )
-    rail.polarity = "bright" if cfg.get("polarity") == "bright" else "dark"
+    pol = cfg.get("polarity")
+    rail.polarity = pol if pol in POLARITIES else POLARITY_AUTO
     rail.search = float(cfg.get("search", 24.0))
     rail.smooth = float(cfg.get("smooth", 1.5))
     rail.min_strength = float(cfg.get("min_strength", 1.0))
     rail.enabled = bool(cfg.get("enabled", True))
     rail.track = bool(cfg.get("track", True))
+    rail.detect = bool(cfg.get("detect", True))
+    rail.auto_threshold = bool(cfg.get("auto_threshold", True))
     return rail.clamp(width, height)
 
 
@@ -262,7 +439,8 @@ def rail_to_config(rail: Rail, width: int, height: int, prev_cfg: Optional[dict]
         "axis": rail.axis, "polarity": rail.polarity, "band": float(rail.band),
         "search": float(rail.search), "smooth": float(rail.smooth),
         "min_strength": float(rail.min_strength), "enabled": bool(rail.enabled),
-        "track": bool(rail.track),
+        "track": bool(rail.track), "detect": bool(rail.detect),
+        "auto_threshold": bool(rail.auto_threshold),
         "a1_frac": min(1.0, max(0.0, float(rail.a1) / a_ext)),
         "a2_frac": min(1.0, max(0.0, float(rail.a2) / a_ext)),
         "center_frac": min(1.0, max(0.0, float(rail.center) / c_ext)),

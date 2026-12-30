@@ -137,6 +137,11 @@ QLabel#LockFoot {{ color: #5C7690; font-size: 11px; }}
 QLabel#LockInfo {{ background: #0B1824; border: 1px solid #1C3348; border-radius: 10px; padding: 11px 13px; color: #A9BFD2; font-size: 12px; }}
 QLineEdit#PinField {{ background: #08121B; border: 1px solid #1E3449; border-radius: 9px; padding: 4px 10px; color: {TEXT}; }}
 QLineEdit#PinField:focus {{ border-color: #2C7772; background: #0A1620; }}
+QPushButton#WinBtn, QPushButton#WinCloseBtn {{ background: transparent; border: 1px solid transparent; border-radius: 7px; color: #7F96AC; font-size: 13px; font-weight: 700; padding: 0px; }}
+QPushButton#WinBtn:hover {{ background: #16283A; border-color: #243A50; color: #DCE9F4; }}
+QPushButton#WinBtn:pressed {{ background: #0E1A27; }}
+QPushButton#WinCloseBtn:hover {{ background: #7A2330; border-color: #A83242; color: #FFE8EA; }}
+QPushButton#WinCloseBtn:pressed {{ background: #5C1822; }}
 
 QFrame#DialogCard {{ background: #0D1925; border: 1px solid #263E55; border-radius: 16px; }}
 QLabel#DialogTitle {{ color: {TEXT}; font-size: 16px; font-weight: 700; }}
