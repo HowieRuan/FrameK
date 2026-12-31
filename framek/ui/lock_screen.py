@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, Tuple
 
 from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QPropertyAnimation,
                             QRectF, QSize, Qt, QTimer, Signal)
@@ -173,6 +173,9 @@ class LockScreen(QWidget):
         self._drag_off: Optional[QPoint] = None
         self._reason = "startup"
         self._anim: Optional[QPropertyAnimation] = None
+        # Background-recording indicator (experiment keeps recording while locked)
+        self._bg_provider: Optional[Callable[[], Tuple[bool, float, str]]] = None
+        self._bg_active = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
@@ -423,6 +426,11 @@ class LockScreen(QWidget):
         self._lock_timer.setInterval(100)
         self._lock_timer.timeout.connect(self._tick_lockout)
 
+        # ticks only while a recording continues behind the lock screen
+        self._bg_timer = QTimer(self)
+        self._bg_timer.setInterval(500)
+        self._bg_timer.timeout.connect(self._tick_bg)
+
         self._set_manual(False)
         self.reload("startup")
 
@@ -435,6 +443,11 @@ class LockScreen(QWidget):
         self._entry = ""
         self._busy = False
         self._anim = None
+        self._bg_active = False
+        try:
+            self._bg_timer.stop()
+        except Exception:
+            pass
         self._lock_timer.stop()
         self._set_manual(False)
         self._setup_msg.setText("")
@@ -464,12 +477,7 @@ class LockScreen(QWidget):
         self._pin_len = max(4, min(12, int(rec.get("pin_len", 4) or 4)))
         self._stack.setCurrentIndex(0)
         self._title.setText("已锁定")
-        if reason == "idle":
-            self._sub.setText("因空闲已自动锁定 · 相机流已关闭，输入 PIN 继续。")
-        elif reason == "manual":
-            self._sub.setText("已手动锁定 · 输入访问 PIN 以继续观测。")
-        else:
-            self._sub.setText("输入访问 PIN 以进入原位观测工作站。")
+        self._sub.setText(self._unlock_base_sub(reason))
         self._pill.set("本机锁定", "muted")
         self._badge.set_state("locked")
         self._dots.configure(self._pin_len, 0, "idle")
@@ -477,6 +485,58 @@ class LockScreen(QWidget):
         self._msg.setStyleSheet(f"color: {theme.TEXT_3};")
         self._sync_throttle()
         self._refresh_keypad_enabled()
+        self._sync_bg()
+
+    # ------------------------------------------------------------------ #
+    # Background recording indicator
+    # ------------------------------------------------------------------ #
+    def set_background_provider(self, fn: Optional[Callable[[], Tuple[bool, float, str]]]) -> None:
+        """Controller hook: returns (recording_in_background, elapsed_s, reason)."""
+        self._bg_provider = fn
+
+    def _unlock_base_sub(self, reason: str) -> str:
+        if reason == "idle":
+            return "因空闲已自动锁定 · 相机流已关闭，输入 PIN 继续。"
+        if reason == "manual":
+            return "已手动锁定 · 输入访问 PIN 以继续观测。"
+        return "输入访问 PIN 以进入原位观测工作站。"
+
+    def _apply_bg_text(self, active: bool, elapsed: float = 0.0, reason: str = "") -> None:
+        if self._mode != "unlock":
+            return
+        if active:
+            sec = max(0, int(elapsed))
+            h, r = divmod(sec, 3600)
+            m, s = divmod(r, 60)
+            txt = f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+            lead = "因空闲已自动锁定" if reason == "idle" else "已锁定"
+            self._sub.setText(f"{lead} · 实验记录后台进行中 {txt}\n画面已隐藏；采集、CSV 与快照继续写入，输入 PIN 解锁查看。")
+            self._pill.set("后台记录中", "warn")
+        else:
+            self._sub.setText(self._unlock_base_sub(self._reason))
+            self._pill.set("本机锁定", "muted")
+
+    def _sync_bg(self) -> None:
+        if self._mode != "unlock" or self._bg_provider is None:
+            return
+        try:
+            active, elapsed, reason = self._bg_provider()
+        except Exception:
+            active, elapsed, reason = False, 0.0, ""
+        active = bool(active)
+        self._bg_active = active
+        self._apply_bg_text(active, float(elapsed or 0.0), str(reason or ""))
+        if active:
+            if not self._bg_timer.isActive():
+                self._bg_timer.start()
+        else:
+            self._bg_timer.stop()
+
+    def _tick_bg(self) -> None:
+        if not self.isVisible():
+            self._bg_timer.stop()
+            return
+        self._sync_bg()
 
     def _show_reason_message(self, text: str, tone: str = "muted") -> None:
         """Optional note for tests/manual relock, never contains sensitive data."""
@@ -711,6 +771,14 @@ class LockScreen(QWidget):
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.OtherFocusReason)
+        self._sync_bg()
+
+    def hideEvent(self, event) -> None:
+        try:
+            self._bg_timer.stop()
+        except Exception:
+            pass
+        super().hideEvent(event)
 
     def _center_on_screen(self) -> None:
         """Centre the lock card on the screen under the cursor (fallback: primary)."""

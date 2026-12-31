@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import math
+import sys
 import time
 from collections import deque
 from datetime import datetime
@@ -48,6 +49,23 @@ EVENT_PRESETS = [
     ("异常干扰", "标记振动、气泡、照明变化等干扰（自动保存快照）"),
 ]
 LOCK_RATE_WINDOW_S = 5.0
+
+# Windows SetThreadExecutionState flags: keep the system awake (the display may
+# still power off) while a recording session is running, so an unattended or
+# background-recorded experiment is not paused by the OS going to sleep.
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def _keep_system_awake(on: bool) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        flags = _ES_CONTINUOUS | (_ES_SYSTEM_REQUIRED if on else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
+    except Exception:
+        pass
 
 
 def fmt_clock(sec: float) -> str:
@@ -1634,6 +1652,7 @@ class WorkbenchPage(QWidget):
         self._session = writer
         self._rec_t0 = time.monotonic()
         self._rec_name = name
+        _keep_system_awake(True)          # no OS sleep while the experiment records
         self._chart_t0 = self._rec_t0
         self._recent_events = []
         self._next_snap_t = self._rec_t0 if interval > 0 else 0.0
@@ -1674,6 +1693,7 @@ class WorkbenchPage(QWidget):
             final = {}
         self._rec_name = ""
         self._next_snap_t = 0.0
+        _keep_system_awake(False)
         self._set_event_buttons_enabled(False)
         self.recordingChanged.emit(False, 0.0)
         self.sessionsChanged.emit()

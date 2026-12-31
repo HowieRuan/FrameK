@@ -54,13 +54,32 @@ class FrameKController(QObject):
         self._in_modal_lock = False
         self._modal_tries = 0
         self._last_activity = time.monotonic()
+        self._lock_reason = ""
         self._idle_timer = QTimer(self)
         self._idle_timer.setInterval(250)
         self._idle_timer.timeout.connect(self._on_idle_tick)
         self.lock.unlocked.connect(self._on_unlocked)
+        self.lock.set_background_provider(self._background_status)
         self.lock.installEventFilter(self)
         self.app.installEventFilter(self)
         self.app.aboutToQuit.connect(self._on_about_to_quit)
+
+    def _background_status(self):
+        """(recording_in_background, elapsed_s, reason) reported to the lock screen.
+
+        True only while the workspace is hidden behind the lock screen *and* a
+        recording session is still running in the background.
+        """
+        w = self.main
+        if self._quitting or w is None or not w.isHidden():
+            return (False, 0.0, "")
+        try:
+            wb = w.workbench
+            if wb.is_recording():
+                return (True, float(wb.recording_elapsed()), self._lock_reason or "idle")
+        except Exception:
+            pass
+        return (False, 0.0, "")
 
     # ================================================================== #
     # Startup / persistence
@@ -91,7 +110,32 @@ class FrameKController(QObject):
     # Unlock → build the main window
     # ================================================================== #
     def _on_unlocked(self) -> None:
-        if self._quitting or self.main is not None:
+        if self._quitting:
+            return
+        w = self.main
+        if w is not None:
+            # A recording kept running in the background while locked: the
+            # workspace is still alive.  Bring the very same window back without
+            # touching the camera, the analysis timers or the session writer.
+            try:
+                self.lock.hide()
+            except Exception:
+                pass
+            try:
+                if w.isMinimized():
+                    w.showNormal()
+                else:
+                    w.show()
+                w.raise_()
+                w.activateWindow()
+                w.setFocus(Qt.OtherFocusReason)
+            except Exception:
+                pass
+            self._last_activity = time.monotonic()
+            self._in_modal_lock = False
+            self._modal_tries = 0
+            self._idle_timer.start()
+            self._on_idle_tick()
             return
         self.lock.hide()
         prefer = str(self.settings.get("last_source") or "").strip() or None
@@ -144,8 +188,36 @@ class FrameKController(QObject):
         if self.main is None:
             return
         self._idle_timer.stop()
-        note = {"idle": "空闲自动锁定", "manual": "手动锁定"}.get(reason, "应用退出")
+        self._in_modal_lock = False
+        self._modal_tries = 0
+        self._lock_reason = reason
         w = self.main
+
+        # An experiment that is being recorded must never be interrupted by a
+        # lock.  Only hide the workspace behind the PIN lock screen; the camera
+        # worker, analysis timers, CSV rows and snapshot writer keep running in
+        # the background.  (Quitting the app still stops and finalises it.)
+        keep_running = False
+        try:
+            keep_running = bool(w.workbench.is_recording())
+        except Exception:
+            keep_running = False
+        if keep_running:
+            try:
+                w.hide()
+            except Exception:
+                pass
+            try:
+                self.lock.reload(reason)
+                self.lock.show()
+                self.lock.raise_()
+                self.lock.activateWindow()
+                self.lock.setFocus(Qt.OtherFocusReason)
+            except Exception:
+                pass
+            return
+
+        note = {"idle": "空闲自动锁定", "manual": "手动锁定"}.get(reason, "应用退出")
         self.main = None
         # Hide the live view first; nothing from the session is visible once
         # the lock transition begins.
@@ -170,8 +242,6 @@ class FrameKController(QObject):
             w.deleteLater()
         except Exception:
             pass
-        self._in_modal_lock = False
-        self._modal_tries = 0
 
     # ================================================================== #
     # Idle auto-lock
@@ -188,7 +258,7 @@ class FrameKController(QObject):
 
     def _on_idle_tick(self) -> None:
         w = self.main
-        if w is None or self._quitting:
+        if w is None or self._quitting or not self._idle_timer.isActive() or w.isHidden():
             return
         minutes = self._idle_minutes()
         total = minutes * 60.0

@@ -113,7 +113,7 @@ class SettingsPage(QWidget):
         self.sel_lock.changed.connect(self._on_auto_lock_changed)
         card.body.addWidget(self._row(
             "空闲自动锁定",
-            "在设定时间内无鼠标 / 键盘操作即自动锁定：立即停止记录、关闭相机流并释放设备，回到 PIN 锁屏。",
+            "在设定时间内无鼠标 / 键盘操作即自动锁定，仅隐藏界面回到 PIN 锁屏。正在进行的实验记录不会中断：相机流、分析、CSV 与快照继续在后台写入；未在记录时则关闭相机流并释放设备。",
             self.sel_lock))
         card.body.addWidget(self._sep())
         # PIN buttons

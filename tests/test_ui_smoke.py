@@ -91,6 +91,58 @@ class TestPinGate(unittest.TestCase):
     def _visible_toplevel_names(self):
         return sorted(type(w).__name__ for w in self.QApplication.topLevelWidgets() if w.isVisible())
 
+    def test_lock_during_recording_keeps_workspace_in_background(self):
+        """A lock while recording must only hide the UI; the session keeps running."""
+        ctl = self.ctl
+        if ctl.main is None:
+            self._type_pin(TEMP_PIN)
+            self._wait(600)
+        self.assertIsNotNone(ctl.main)
+        w = ctl.main
+        wb = w.workbench
+
+        class _FakeSession:          # no camera / files needed for the controller logic
+            pass
+
+        wb._session = _FakeSession()
+        wb._rec_t0 = __import__("time").monotonic() - 3.0
+        self.addCleanup(lambda: setattr(wb, "_session", None))
+        self.assertTrue(wb.is_recording())
+
+        # ---- manual lock while "recording": hide only, never stop or destroy
+        w.lockRequested.emit()
+        self._wait(350)
+        self.assertIs(ctl.main, w, "workspace must stay alive while recording")
+        self.assertTrue(w.isHidden() and not w.isVisible())
+        self.assertTrue(ctl.lock.isVisible())
+        self.assertEqual(self._visible_toplevel_names(), ["LockScreen"])
+        self.assertTrue(wb.is_recording(), "locking must not stop the experiment")
+        self.assertIn("后台记录中", ctl.lock._pill.text())
+        self.assertIn("实验记录后台进行中", ctl.lock._sub.text())
+        self._wait(750)              # background ticker updates the elapsed time
+        self.assertIn("实验记录后台进行中", ctl.lock._sub.text())
+        self.assertTrue(wb.is_recording())
+        self.assertTrue(w.isHidden())
+
+        # ---- unlock returns to the very same window, recording untouched
+        self._type_pin(TEMP_PIN)
+        self._wait(700)
+        self.assertIs(ctl.main, w, "the same workspace window must come back")
+        self.assertTrue(w.isVisible())
+        self.assertFalse(ctl.lock.isVisible())
+        self.assertEqual(self._visible_toplevel_names(), ["MainWindow"])
+        self.assertTrue(wb.is_recording())
+
+        # ---- without an active recording the next lock destroys the window as before
+        wb._session = None
+        w.lockRequested.emit()
+        self._wait(350)
+        self.assertIsNone(ctl.main)
+        self.assertTrue(ctl.lock.isVisible())
+        self.assertEqual(self._visible_toplevel_names(), ["LockScreen"])
+        self.assertIn("本机锁定", ctl.lock._pill.text())
+        self.assertNotIn("实验记录后台进行中", ctl.lock._sub.text())
+
     def test_pin_gate_lifecycle(self):
         ctl = self.ctl
         # 1. locked at startup: only the lock screen exists, no main window

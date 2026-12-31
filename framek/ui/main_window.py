@@ -175,7 +175,7 @@ class MainWindow(QMainWindow):
         self.btn_lock.setFixedHeight(32)
         self.btn_lock.setCursor(Qt.PointingHandCursor)
         self.btn_lock.setFocusPolicy(Qt.NoFocus)
-        self.btn_lock.setToolTip("立即锁定：停止记录、关闭相机流并释放设备（Ctrl+L）")
+        self.btn_lock.setToolTip("立即锁定（Ctrl+L）：正在记录时仅隐藏界面回到锁屏，实验在后台继续采集、写入数据与快照；未记录时关闭相机流并释放设备")
         self.btn_lock.clicked.connect(self._request_lock)
         lay.addWidget(self.btn_lock, 0, Qt.AlignVCenter)
         return bar
