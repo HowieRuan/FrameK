@@ -266,16 +266,17 @@ python -m unittest discover -s tests -v
 ```
 
 - `tests/test_analysis.py`：边缘检测（水平暗 / 亮样品、垂直噪声、无效帧）、自动极性、自动阈值（噪声拒绝 / 随噪声抬升 / 手动阈值覆盖）、自动寻边、失锁重捕与宽度门限、大位移自跟踪、参数往返。
+- `tests/test_image_view.py`：画面上的测量轨交互（水平 / 垂直的整体拖动、边缘把手、测量带边缘、重画），回归验证垂直轨沿 y 移动边界、沿 x 平移且不会跳到画面最右。
 - `tests/test_session.py`：会话写入 / 收尾、CSV、摘要、导出、Unicode 路径快照。
 - `tests/test_security.py`：哈希与校验、节流持久化、PIN 文件格式校验、篡改防护。
 - `tests/test_media_backend.py`：图像 / 视频回放后端。
 - `tests/test_ui_smoke.py`：**PIN 门禁不变量**（未解锁不创建主窗 / 错误 PIN 被拒 / 锁定销毁主窗 / 重组主窗），offscreen 运行、隔离临时配置。
 
-共 **32** 项，全部通过。
+共 **38** 项，全部通过。
 
 硬件冒烟脚本 `tools/test_backends.py` 会真实打开本机所有可用后端（演示、大恒、通用 GenTL、UVC、图像 / 视频），需要相机与厂商 SDK，不属于单元测试。
 
-UI 已在 Windows 11（150% 缩放）上完成真实桌面端到端验证：解锁 → 连接演示 → 自动基线 → 手动设基准 / 清除 → 自动 / 手动阈值切换 → 自动 / 手控对比 → 固定卡尺 → 自动寻边 → 记录（CSV 含 `threshold` 列）→ 事件 / 快照 → 停止 → 记录页复盘 → 导出 → 设置调频 → 锁定 → 自动重连 → 空闲自动锁定（含模态对话框被取消）→ 退出；锁屏的最小化 / 关闭按钮也做了真实点击测试。另验证真实大恒 `MER2-135-150U3M` 原生取流（640×480 @ 100 fps）、UVC 与 `GxU3VTL.cti` 通用 GenTL 取流。
+UI 已在 Windows 11（150% 缩放）上完成真实桌面端到端验证：解锁 → 连接演示 → 自动基线 → 手动设基准 / 清除 → 自动 / 手动阈值切换 → 自动 / 手控对比 → 固定卡尺 → 自动寻边 → 垂直轨拖动 → 记录（CSV 含 `threshold` 列）→ 事件 / 快照 → 停止 → 记录页复盘 → 导出 → 设置调频 → 锁定 → 自动重连 → 空闲自动锁定（含模态对话框被取消）→ 退出；锁屏的最小化 / 关闭按钮也做了真实点击测试。另验证真实大恒 `MER2-135-150U3M` 原生取流（640×480 @ 100 fps）、UVC 与 `GxU3VTL.cti` 通用 GenTL 取流。
 
 ## 项目结构
 
@@ -307,7 +308,7 @@ framek/
     ├── plot_views.py    # 灰度剖面与直方图
     ├── trend.py         # pyqtgraph 趋势图（实时 / 静态）
     └── dialogs.py       # 无边框卡片式对话框
-tests/                   # 无需硬件的单元 / UI 冒烟测试（32 项）
+tests/                   # 无需硬件的单元 / UI 冒烟测试（38 项）
 tools/                   # set_pin.py（PIN 管理）、test_backends.py（硬件冒烟）
 installer/               # Inno Setup 安装包脚本 FrameK.iss + 简体中文语言文件
 assets/                  # 程序图标

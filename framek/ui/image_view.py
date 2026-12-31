@@ -123,7 +123,6 @@ class ImageView(QWidget):
         self._drag: Optional[str] = None
         self._drag_last_widget: QPointF = QPointF()
         self._drag_last_img: Tuple[float, float] = (0.0, 0.0)
-        self._grab_off: Tuple[float, float] = (0.0, 0.0)
         self._band_edge0: float = 0.0
         self._draw_armed: bool = False
         self._draw_p0: Optional[Tuple[float, float]] = None
@@ -597,14 +596,18 @@ class ImageView(QWidget):
             p.setBrush(QColor(border))
             p.drawEllipse(QPointF(px, py), r * 0.34, r * 0.34)
 
+        def railpt(a: float, c: float) -> Tuple[float, float]:
+            # (a, center) for a horizontal rail, (center, a) for a vertical one.
+            return wpt(a, c) if horiz else wpt(c, a)
+
         if self._overlay and not self._draw_armed:
             for key, a in (("a1", rail.a1), ("a2", rail.a2)):
-                px, py = wpt(a, rail.center)
+                px, py = railpt(a, rail.center)
                 if img_rect.adjusted(-30, -30, 30, 30).contains(QPointF(px, py)):
                     grip(px, py, 6.5 if self._hover == key or self._drag == key else 5.5,
                          "#0A1620", a_col if enabled else "#8AA0B5", active=self._drag == key)
             # centre move grip (small capsule with three bars)
-            cx, cy = wpt(0.5 * (rail.a1 + rail.a2), rail.center)
+            cx, cy = railpt(0.5 * (rail.a1 + rail.a2), rail.center)
             gw, gh = 26.0, 16.0
             gr = QRectF(cx - gw * 0.5, cy - gh * 0.5, gw, gh)
             p.setPen(QPen(_col(a_col, 170 if self._hover in ("move",) or self._drag == "move" else 100), 1.0))
@@ -754,7 +757,9 @@ class ImageView(QWidget):
             return ""
         # handles
         for key, a in (("a1", rail.a1), ("a2", rail.a2)):
-            hx, hy = self._to_widget(a, rail.center)
+            # Horizontal rail: edge handles sit along x at the strip's y centre.
+            # Vertical rail: edge handles sit along y at the strip's x centre.
+            hx, hy = self._to_widget(a, rail.center) if horiz else self._to_widget(rail.center, a)
             if (hx - wx) ** 2 + (hy - wy) ** 2 <= 11.0 ** 2:
                 return key
         # strip
@@ -831,8 +836,6 @@ class ImageView(QWidget):
             self._drag_last_img = self._to_image(pos.x(), pos.y())
             rail = self._rail
             if hit == "move":
-                self._grab_off = (rail.a1 - self._drag_last_img[0], rail.a2 - self._drag_last_img[0],
-                                  rail.center - self._drag_last_img[1])
                 self.setCursor(Qt.ClosedHandCursor)
             elif hit in ("band_lo", "band_hi"):
                 self._band_edge0 = rail.center - rail.band * 0.5 if hit == "band_lo" else rail.center + rail.band * 0.5
@@ -897,8 +900,15 @@ class ImageView(QWidget):
                     rail.a2 = new
                     changed = True
         elif self._drag == "move":
-            da = along - self._drag_last_img[0]
-            dc = perp - self._drag_last_img[1]
+            # _drag_last_img is always (image x, image y).  For a horizontal rail
+            # "along" the rail is x and the strip centre moves in y; for a vertical
+            # rail it is the other way round (y along the edges, x = strip centre).
+            if horiz:
+                da = ix - self._drag_last_img[0]
+                dc = iy - self._drag_last_img[1]
+            else:
+                da = iy - self._drag_last_img[1]
+                dc = ix - self._drag_last_img[0]
             n1 = rail.a1 + da
             n2 = rail.a2 + da
             # keep both ends inside

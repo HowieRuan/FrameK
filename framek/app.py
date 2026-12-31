@@ -270,7 +270,11 @@ def _cursor_pos():
 
 
 def create_application(argv=None) -> QApplication:
-    app = QApplication(argv if argv is not None else sys.argv)
+    # Reuse an existing QApplication (e.g. when tests or embedding code already
+    # created one) instead of failing with "a QApplication instance already exists".
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(f"{APP_NAME} · {APP_NAME_CN}")
     app.setApplicationVersion(__version__)
